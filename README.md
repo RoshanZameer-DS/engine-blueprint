@@ -2,6 +2,8 @@
 
 A 3D cutaway of a jet engine that you can watch age. Press Play and the sections change colour as their sensors move, the predicted cycles left count down, and the call goes from **Healthy** to **Plan the shop visit** to **Pull now**.
 
+**Live: https://roshanzameer-ds.github.io/engine-blueprint/**
+
 ![Engine blueprint](preview.png)
 
 - Drag to turn the engine, click a part to see its sensors.
