@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Engine blueprint</title>
+<style>
+:root{--paper:#061a30;--panel:#0a2645;--ink:#e3f1ff;--soft:#9fc0e0;--line:#2c5a87;--ok:#6fe0ff;--warn:#ffc247;--alarm:#ff5d47}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--paper);color:var(--ink);font:15px/1.35 Bahnschrift,"DIN Alternate","Segoe UI",sans-serif}
+main{height:100vh;display:grid;grid-template:"head head" auto "stage side" minmax(0,1fr)/minmax(0,1fr) 340px}
+header{grid-area:head;display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center;padding:9px 16px;border-bottom:1px solid var(--line)}
+h1{margin:0;font-size:24px;font-weight:600;margin-right:auto}
+select,button,input{font:inherit;color:var(--ink);accent-color:var(--ok)}
+select,button{background:var(--panel);border:1px solid var(--line);padding:5px 14px;cursor:pointer}
+input[type=range]{width:min(320px,30vw);vertical-align:middle}
+:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
+#stage{grid-area:stage;position:relative;min-height:0;overflow:hidden;
+  background:radial-gradient(ellipse at 50% 48%,#164a7c 0,#08213d 55%,#05162a 100%)}
+#stage::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:linear-gradient(rgba(150,200,245,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(150,200,245,.06) 1px,transparent 1px);background-size:28px 28px}
+canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+#leads{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#leads line{stroke:var(--c);stroke-width:1.2;opacity:.8}
+#leads circle{fill:var(--c)}
+.call{position:absolute;transform:translateX(-50%);white-space:nowrap;background:rgba(6,26,48,.9);border:1px solid var(--c);padding:4px 10px;font-size:14px}
+.call[aria-pressed=true]{background:var(--c);color:#06182c}
+.note{position:absolute;left:14px;bottom:8px;right:14px;font-size:12px;color:var(--soft);pointer-events:none}
+aside{grid-area:side;display:flex;flex-direction:column;min-height:0;overflow:auto;border-left:1px solid var(--line);background:var(--panel)}
+aside section{padding:10px 16px;border-bottom:1px solid var(--line)}
+h2{margin:0 0 4px;font-size:15px;font-weight:600;color:var(--soft)}
+#verdict{border-left:6px solid var(--c)}
+#call{font-size:28px;color:var(--c);line-height:1.15}
+#left{font-size:44px;line-height:1.05;font-variant-numeric:tabular-nums}
+#chart{width:100%;height:auto;display:block}
+#chart text{fill:var(--soft);font-size:11px}
+table{width:100%;border-collapse:collapse}
+td{padding:3px 0;border-bottom:1px solid rgba(44,90,135,.6)}
+td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+@media(max-width:860px){main{height:auto;grid-template:"head" auto "stage" 70vh "side" auto/1fr}.call{font-size:11px;padding:2px 5px}}
+</style>
+<main>
+<header>
+  <h1>Engine blueprint</h1>
+  <label>Engine <select id="unit"></select></label>
+  <label>Cycle <input id="cycle" type="range" min="1"></label>
+  <button id="play">Play</button>
+</header>
+
+<div id="stage">
+  <canvas id="gl" aria-label="Three-dimensional cutaway of a turbofan engine. Drag to turn it."></canvas>
+  <svg id="leads"></svg>
+  <div id="calls"></div>
+  <div class="note">Drag to turn, click a part. Colour shows how far its sensors have moved from the first 20 cycles. Simulated NASA C-MAPSS data, illustrative artwork, independent demo.</div>
+</div>
+
+<aside>
+  <section id="verdict" aria-live="polite">
+    <h2 id="who"></h2>
+    <div id="call"></div>
+    <div><span id="left"></span> cycles left, predicted</div>
+  </section>
+  <section><h2>Predicted (solid) against what happened (dashed)</h2><svg id="chart" viewBox="0 0 320 140" role="img" aria-label="Cycles left over the engine's life"></svg></section>
+  <section><h2 id="secName"></h2><table id="sensors"></table></section>
+</aside>
+</main>
+
+<script>
+const D = __DATA__;
+const $ = id => document.getElementById(id);
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// ---------- 3D: engine axis is x, angle 0 is up, angle 90 degrees faces the viewer ----------
+const cv = $("gl"), gl = cv.getContext("webgl", {alpha:true, antialias:true});
+const RAD = Math.PI/180;
+const vs = `attribute vec3 p,n;uniform mat4 vp;uniform float spin;varying vec3 N,P;
+void main(){float c=cos(spin),s=sin(spin);mat3 R=mat3(1.,0.,0., 0.,c,s, 0.,-s,c);P=R*p;N=R*n;gl_Position=vp*vec4(P,1.);}`;
+const fs = `precision mediump float;varying vec3 N,P;uniform vec3 base,tint,eye;uniform float amt,glow,alpha;
+void main(){vec3 n=normalize(N),v=normalize(eye-P);if(dot(n,v)<0.)n=-n;
+vec3 l=normalize(vec3(-.35,.75,.6)),l2=normalize(vec3(.6,-.3,.5));
+float d=max(dot(n,l),0.),d2=max(dot(n,l2),0.),spec=pow(max(dot(n,normalize(l+v)),0.),38.),rim=pow(1.-max(dot(n,v),0.),3.);
+vec3 m=mix(base,tint,amt*.75);
+vec3 c=m*(.24+.72*d+.25*d2)+vec3(.95)*spec*.85+vec3(.35,.7,1.)*rim*.45+tint*amt*.28;
+c=mix(c,base*(1.2+.3*d),glow);gl_FragColor=vec4(c,alpha);}`;
+function shader(type, src){ const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s)); return s; }
+const U = {}; let aP, aN;
+if (gl) {
+  const pr = gl.createProgram();
+  gl.attachShader(pr, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, shader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(pr); gl.useProgram(pr);
+  for (const k of ["vp","spin","base","tint","eye","amt","glow","alpha"]) U[k] = gl.getUniformLocation(pr,k);
+  aP = gl.getAttribLocation(pr,"p"); aN = gl.getAttribLocation(pr,"n");
+  gl.enableVertexAttribArray(aP); gl.enableVertexAttribArray(aN);
+}
+
+const parts = [];
+function add(verts, o) { // verts: flat [px,py,pz,nx,ny,nz,...]
+  if (!gl) return;
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(verts),gl.STATIC_DRAW);
+  parts.push(Object.assign({buf:b, count:verts.length/6, color:[.6,.65,.72], spool:0, sec:null, glow:0, alpha:1, mode:gl.TRIANGLES}, o));
+}
+const at = (x,r,a) => [x, r*Math.cos(a), r*Math.sin(a)];
+const quad = (out, a,b,c,d, na,nb,nc,nd) => { for (const [p,n] of [[a,na],[b,nb],[c,nc],[a,na],[c,nc],[d,nd]]) out.push(...p,...n); };
+
+// surface of revolution of a profile [[x,r],...] between two angles
+function lathe(profile, from=0, to=360, seg=72) {
+  const out = [], n = Math.max(2, Math.ceil(seg*(to-from)/360));
+  for (let i=0;i<profile.length-1;i++) {
+    const [x0,r0]=profile[i], [x1,r1]=profile[i+1], len=Math.hypot(x1-x0,r1-r0)||1, nx=-(r1-r0)/len, nr=(x1-x0)/len;
+    for (let j=0;j<n;j++) {
+      const a=(from+(to-from)*j/n)*RAD, b=(from+(to-from)*(j+1)/n)*RAD;
+      quad(out, at(x0,r0,a),at(x1,r1,a),at(x1,r1,b),at(x0,r0,b), at(nx,nr,a),at(nx,nr,a),at(nx,nr,b),at(nx,nr,b));
+    }
+  }
+  return out;
+}
+
+// one ring of twisted blades
+function ring(x, hub, tip, count, chord, twist0, twist1, sweep=0) {
+  const out = [], steps = 6;
+  const point = (k, t, side) => {           // t: 0 hub .. 1 tip, side: -1 leading, +1 trailing
+    const r = hub+(tip-hub)*t, tw = (twist0+(twist1-twist0)*t)*RAD, c = chord*(1-.18*t);
+    const a = k*2*Math.PI/count + side*.5*c*Math.sin(tw)/r + sweep*t*t;
+    return at(x + side*.5*c*Math.cos(tw), r, a);
+  };
+  const sub = (a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+  const cross = (a,b)=>{const c=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],l=Math.hypot(...c)||1;return c.map(v=>v/l);};
+  for (let k=0;k<count;k++) for (let i=0;i<steps;i++) {
+    const a=point(k,i/steps,-1), b=point(k,i/steps,1), c=point(k,(i+1)/steps,1), d=point(k,(i+1)/steps,-1);
+    const n = cross(sub(b,a), sub(d,a));
+    quad(out,a,b,c,d,n,n,n,n);
+  }
+  return out;
+}
+
+function tube(points, radius) { // pipework along a path of [x,r,angleDegrees]
+  const out=[], P=[];
+  for (let i=0;i<points.length-1;i++) for (let s=0;s<14;s++) { const t=s/14, [a,b]=[points[i],points[i+1]];
+    P.push(at(a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, (a[2]+(b[2]-a[2])*t)*RAD)); }
+  P.push(at(points.at(-1)[0], points.at(-1)[1], points.at(-1)[2]*RAD));
+  const norm = v => { const l=Math.hypot(...v)||1; return v.map(c=>c/l); };
+  const rings = P.map((p,i) => {
+    const t = norm((P[i+1]||p).map((c,k)=>c-(P[i-1]||p)[k]));
+    const u = norm([0, p[1], p[2]]), w = norm([t[1]*u[2]-t[2]*u[1], t[2]*u[0]-t[0]*u[2], t[0]*u[1]-t[1]*u[0]]);
+    return Array.from({length:9}, (_,j) => { const a=j/8*2*Math.PI, n=[0,1,2].map(k=>u[k]*Math.cos(a)+w[k]*Math.sin(a)); return {p:p.map((c,k)=>c+n[k]*radius), n}; });
+  });
+  for (let i=0;i<rings.length-1;i++) for (let j=0;j<8;j++) { const a=rings[i][j], b=rings[i+1][j], c=rings[i+1][j+1], d=rings[i][j+1]; quad(out,a.p,b.p,c.p,d.p,a.n,b.n,c.n,d.n); }
+  return out;
+}
+
+// cut window: the casings are drawn only outside [a0, a1], so the inside shows
+function shell(profileOut, profileIn, a0, a1, color) {
+  add(lathe(profileOut, a1, a0+360), {color});
+  add(lathe(profileIn,  a1, a0+360), {color:color.map(c=>c*.55)});
+  for (const a of [a0,a1]) { // bright cut face
+    const out=[], A=a*RAD, n=[0,-Math.sin(A),Math.cos(A)];
+    for (let i=0;i<profileOut.length-1;i++) quad(out, at(...profileOut[i],A), at(...profileOut[i+1],A), at(...profileIn[i+1],A), at(...profileIn[i],A), n,n,n,n);
+    add(out, {color:[.28,.55,.72], glow:.45});
+  }
+}
+
+const steel=[.56,.62,.70], silver=[.74,.79,.86], blue=[.30,.48,.74], dark=[.24,.28,.35], brass=[.62,.56,.46], titanium=[.52,.55,.62];
+const STAGE_X = {fan:-3.55, lpc:-2.45, hpc:-.75, comb:1.15, hpt:2.25, lpt:3.45};
+if (gl) {
+  // nacelle and core casing
+  shell([[-4.7,2.35],[-4.45,2.58],[-3.6,2.68],[-2.4,2.62],[-1.2,2.45],[-.2,2.2]], [[-4.7,2.35],[-4.45,2.2],[-3.6,2.16],[-2.4,2.14],[-1.2,2.1],[-.2,2.14]], -5, 200, [.66,.71,.79]);
+  shell([[-2.9,1.36],[-1.9,1.34],[-.4,1.18],[.5,1.2],[1.6,1.24],[2.5,1.22],[3.2,1.42],[4.2,1.56]], [[-2.9,1.26],[-1.9,1.22],[-.4,1.08],[.5,1.11],[1.6,1.14],[2.5,1.13],[3.2,1.33],[4.2,1.47]], 12, 168, steel);
+  for (const [x,r] of [[-2.9,1.33],[-1.9,1.31],[-.4,1.16],[.5,1.18],[1.7,1.22],[2.6,1.22],[4.15,1.54]])
+    add(lathe([[x-.05,r],[x-.05,r+.11],[x+.05,r+.11],[x+.05,r]], 168, 372), {color:silver});
+  // exhaust nozzle petals and tail cone
+  for (let a=170;a<370;a+=12.5) add(lathe([[4.2,1.57],[5.05,1.28]], a, a+11), {color:dark});
+  add(lathe([[3.9,.62],[4.4,.55],[5.0,.34],[5.55,.01]]), {color:brass});
+  // spinner and its spiral mark
+  add(lathe([[-4.55,.01],[-4.35,.2],[-4.05,.4],[-3.7,.55],[-3.35,.62]]), {color:dark, spool:1});
+  const spiral=[]; for (let i=0;i<=20;i++) { const t=i/20; spiral.push([-4.5+t*.95, .06+t*.53, t*400]); }
+  add(tube(spiral,.022), {color:silver, spool:1});
+  // shafts
+  add(lathe([[-3.4,.2],[3.9,.2]]), {color:silver, spool:1});
+  add(lathe([[-1.9,.33],[2.55,.33]], 190, 350), {color:titanium, spool:2});
+  // fan
+  add(ring(STAGE_X.fan, .6, 2.1, 24, .62, 28, 62, .34), {color:[.55,.66,.82], spool:1, sec:"fan"});
+  add(lathe([[-3.8,.6],[-3.25,.64]]), {color:dark, spool:1, sec:"fan"});
+  add(ring(-2.9, 1.37, 2.13, 40, .26, -18, -26), {color:steel, sec:"fan"}); // outlet guide vanes
+  // compressors and turbines: rotor, stator and disc per stage
+  const row = (sec, spool, x0, dx, n, tip0, tip1, hub0, hub1, count, chord, color, twist) => {
+    for (let i=0;i<n;i++) { const t=n>1?i/(n-1):0, x=x0+i*dx, tip=tip0+(tip1-tip0)*t, hub=hub0+(hub1-hub0)*t;
+      add(ring(x, hub, tip, count, chord, twist*.7, twist), {color, spool, sec});
+      add(ring(x+dx*.5, hub+.03, tip, count+7, chord*.6, -twist*.6, -twist*.8), {color:color.map(c=>c*.72), sec});
+      add(lathe([[x-.07,.34],[x-.04,hub-.08],[x-.09,hub],[x+.09,hub],[x+.04,hub-.08],[x+.07,.34]]), {color:color.map(c=>c*.8), spool, sec});
+    }
+  };
+  row("lpc",1, -2.65,.27, 3, 1.22,1.16, .72,.76, 36,.2, blue, 45);
+  row("hpc",2, -1.75,.245, 9, 1.12,.92, .6,.72, 44,.16, silver, 48);
+  row("hpt",2, 2.05,.3, 2, 1.08,1.12, .72,.7, 52,.2, brass, -50);
+  row("lpt",1, 2.85,.27, 5, 1.24,1.44, .66,.55, 56,.19, titanium, -45);
+  // combustor: liner, cans and fuel nozzles
+  add(lathe([[.55,.78],[.8,1.02],[1.3,1.06],[1.8,.9]], 165, 375), {color:[.55,.36,.25], sec:"comb"});
+  add(lathe([[.55,.72],[.8,.52],[1.3,.5],[1.8,.68]]), {color:[.45,.3,.24], sec:"comb"});
+  for (let a=0;a<360;a+=30) {
+    add(tube([[.62,.84,a],[1.0,.86,a],[1.45,.8,a]], .13), {color:[.75,.45,.22], sec:"comb"});
+    add(tube([[.35,1.14,a],[.5,.9,a],[.66,.83,a]], .03), {color:brass, sec:"comb"});
+  }
+  // pipes, gearbox and control box along the outside
+  const pipe=(c,r,pts)=>add(tube(pts,r),{color:c});
+  pipe([.78,.55,.25], .035, [[-2.6,1.45,150],[-1.2,1.36,128],[.2,1.34,150],[1.4,1.36,135],[2.4,1.34,165]]);
+  pipe(silver, .03, [[-2.8,1.47,185],[-.9,1.33,196],[.9,1.32,176],[2.5,1.34,200],[3.6,1.6,190]]);
+  pipe([.3,.55,.85], .028, [[-2.2,1.42,215],[-.3,1.3,160],[1.1,1.35,205],[2.2,1.3,180]]);
+  pipe([.7,.3,.25], .025, [[-1.8,1.38,140],[0,1.3,178],[.6,1.28,132],[1.6,1.3,155]]);
+  for (const [x0,x1,r,a0,a1,c] of [[-1.7,-.9,1.62,165,195,dark],[.1,.75,1.5,140,158,steel],[-2.6,-2.1,1.58,205,225,titanium]]) {
+    add(lathe([[x0,1.36],[x0,r],[x1,r],[x1,1.36]], a0, a1), {color:c});
+  }
+  // flame and air: soft additive shapes
+  for (const [r,x0,x1,c,al] of [[.86,.75,1.75,[1,.42,.08],.55],[.74,.7,1.95,[1,.72,.2],.45],[.62,.9,2.0,[1,.3,.05],.35]])
+    add(lathe([[x0,r-.06],[(x0+x1)/2,r+.08],[x1,r-.1]]), {color:c, glow:1, alpha:al, flame:true});
+  for (let i=0;i<46;i++) { const a=(i*137.5)%360, core=i%3===0;
+    add(tube([[0,core?.45:1.75,a],[.34,core?.45:1.75,a]], core?.012:.016), {color:core?[1,.6,.25]:[.45,.85,1], glow:1, alpha:.55, air:{x:(i*.618%1)*9.4, core, flip:i}}); }
+}
+
+// ---------- camera ----------
+let yaw=-.52, pitch=.2, dist=12, VP=new Float32Array(16), eye=[0,0,12];
+const mul=(a,b)=>{const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)o[c*4+r]+=a[k*4+r]*b[c*4+k];return o;};
+function camera(w,h) {
+  const f=1/Math.tan(16*RAD), asp=w/h, near=1, far=80;
+  dist = Math.max(5.7*f/asp, 3.9*f);
+  const cy=Math.cos(yaw), sy=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+  eye=[dist*sy*cp - .15, dist*sp, dist*cy*cp];
+  const z=[sy*cp, sp, cy*cp], x=[cy,0,-sy], y=[-sy*sp, cp, -cy*sp], d=(a)=>-(a[0]*eye[0]+a[1]*eye[1]+a[2]*eye[2]);
+  const view=new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, d(x),d(y),d(z),1]);
+  const proj=new Float32Array([f/asp,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0]);
+  VP=mul(proj,view);
+}
+function project(p,w,h) {
+  const m=VP, q=[0,1,3].map(r=>m[r]*p[0]+m[4+r]*p[1]+m[8+r]*p[2]+m[12+r]);
+  return [(q[0]/q[2]*.5+.5)*w, (.5-q[1]/q[2]*.5)*h];
+}
+
+// ---------- state ----------
+let engine, t=1, section="hpc", timer=null;
+const COL={ok:"#6fe0ff",warn:"#ffc247",alarm:"#ff5d47"}, RGB={warn:[1,.68,.1], alarm:[1,.22,.12]};
+const level = v => v<1 ? "ok" : v<2 ? "warn" : "alarm";
+const moved = id => { const s=D.sections.find(x=>x.id===id).sensors; return s.reduce((a,[k])=>a+Math.abs(engine.drift[k][t-1]),0)/s.length; };
+let health={};
+
+// ---------- drawing loop ----------
+let spin=0, last=0;
+function frame(now) {
+  const dt=Math.min(.05,(now-last)/1000||0); last=now; if(!still) spin+=dt;
+  const dpr=Math.min(devicePixelRatio||1,2), w=cv.clientWidth, h=cv.clientHeight;
+  if (cv.width!==Math.round(w*dpr) || cv.height!==Math.round(h*dpr)) { cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+  camera(w,h);
+  if (gl) {
+    gl.viewport(0,0,cv.width,cv.height); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST);
+    gl.uniform3fv(U.eye,eye);
+    for (const pass of [false,true]) {
+      if (pass) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE); gl.depthMask(false); }
+      for (const p of parts) {
+        if ((p.alpha<1)!==pass) continue;
+        let vp=VP, alpha=p.alpha;
+        if (p.air) { const x=-5.2+(p.air.x+spin*(p.air.core?2.6:3.4))%9.4;
+          if (p.air.core && (x<-3.2||x>5)) continue;
+          const T=new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1]); vp=mul(VP,T); }
+        if (p.flame) alpha*=.82+.18*Math.sin(spin*23+p.count);
+        const H=p.sec && health[p.sec], hot=H && H.level!=="ok";
+        gl.uniformMatrix4fv(U.vp,false,vp); gl.uniform1f(U.spin, p.spool===1?spin*1.6:p.spool===2?spin*2.7:0);
+        gl.uniform3fv(U.base,p.color); gl.uniform3fv(U.tint, hot?RGB[H.level]:p.color);
+        gl.uniform1f(U.amt, hot?Math.min(1,.45+(H.v-1)*.35):0); gl.uniform1f(U.glow,p.glow); gl.uniform1f(U.alpha,alpha);
+        gl.bindBuffer(gl.ARRAY_BUFFER,p.buf); gl.vertexAttribPointer(aP,3,gl.FLOAT,false,24,0); gl.vertexAttribPointer(aN,3,gl.FLOAT,false,24,12);
+        gl.drawArrays(p.mode,0,p.count);
+      }
+      if (pass) { gl.disable(gl.BLEND); gl.depthMask(true); }
+    }
+  }
+  place(w,h);
+  requestAnimationFrame(frame);
+}
+
+// callouts: alternate above and below, joined to the part by a leader line
+const ANCHOR={fan:2.1, lpc:1.22, hpc:1.05, comb:1.05, hpt:1.1, lpt:1.45}, TOP={fan:1, hpc:1, hpt:1};
+function place(w,h) {
+  let s=""; const taken={1:-1e9,0:-1e9};
+  for (const sec of D.sections) {
+    const b=$("c-"+sec.id), up=TOP[sec.id]?1:0, r=ANCHOR[sec.id];
+    const a=project([STAGE_X[sec.id], up?r*.92:-r*.92, r*.35], w,h);
+    const half=b.offsetWidth/2, x=Math.min(w-half-6, Math.max(a[0], taken[up]+half+8, half+6)), y=up?Math.max(10,h*.06):h-64;
+    taken[up]=x+half;
+    b.style.left=x+"px"; b.style.top=y+"px";
+    s+=`<g style="--c:${COL[health[sec.id].level]}"><line x1="${x}" y1="${up?y+b.offsetHeight:y}" x2="${a[0]}" y2="${a[1]}"/><circle cx="${a[0]}" cy="${a[1]}" r="4"/></g>`;
+  }
+  $("leads").innerHTML=s;
+}
+
+// ---------- panel ----------
+function chart() {
+  const W=320,H=140,L=28,B=8, top=Math.max(engine.life,130);
+  const x=c=>L+(W-L-4)*(c-1)/(engine.life-1), y=v=>6+(H-B-6)*(1-v/top);
+  const line=f=>Array.from({length:t},(_,i)=>`${i?"L":"M"}${x(i+1).toFixed(1)} ${y(f(i)).toFixed(1)}`).join("");
+  let s="";
+  for (const v of [0,30,60,120]) s+=`<line x1="${L}" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="#2c5a87" ${v===30||v===60?'stroke-dasharray="4 4"':""}/><text x="${L-5}" y="${y(v)+4}" text-anchor="end">${v}</text>`;
+  s+=`<path d="${line(i=>engine.pred[i])}L${x(t)} ${y(0)}L${x(1)} ${y(0)}Z" fill="#6fe0ff" opacity=".14"/>`;
+  s+=`<path d="${line(i=>engine.life-i-1)}" fill="none" stroke="#e3f1ff" stroke-width="1.3" stroke-dasharray="5 4"/>`;
+  s+=`<path d="${line(i=>engine.pred[i])}" fill="none" stroke="#6fe0ff" stroke-width="2.2"/>`;
+  $("chart").innerHTML=s;
+}
+function render() {
+  $("cycle").value=t;
+  for (const sec of D.sections) {
+    const v=moved(sec.id); health[sec.id]={v, level:level(v)};
+    const b=$("c-"+sec.id); b.style.setProperty("--c",COL[level(v)]); b.setAttribute("aria-pressed",sec.id===section);
+  }
+  const sec=D.sections.find(x=>x.id===section);
+  $("secName").textContent=sec.name+": change in sensors";
+  $("sensors").innerHTML=sec.sensors.map(([k,name])=>{ const v=engine.drift[k][t-1];
+    return `<tr><td>${name}</td><td style="color:${COL[level(Math.abs(v))]}">${v>=0?"+":""}${v.toFixed(1)} σ</td></tr>`; }).join("");
+  const p=engine.pred[t-1];
+  $("who").textContent=`Engine ${engine.unit}, cycle ${t}`;
+  $("left").textContent=p>=120?"120+":p;
+  const [word,c]=p<=30?["Pull now",COL.alarm]:p<=60?["Plan the shop visit",COL.warn]:["Healthy",COL.ok];
+  $("call").textContent=word; $("verdict").style.setProperty("--c",c);
+  chart();
+}
+
+function stop(){ clearInterval(timer); timer=null; $("play").textContent="Play"; }
+function pick(unit){ stop(); engine=D.engines.find(e=>e.unit===+unit); $("cycle").max=engine.life; t=1; }
+
+$("calls").innerHTML=D.sections.map(s=>`<button class="call" id="c-${s.id}">${{lpc:"LP compressor",hpc:"HP compressor",hpt:"HP turbine",lpt:"LP turbine"}[s.id]||s.name}</button>`).join("");
+for (const s of D.sections) $("c-"+s.id).onclick=()=>{ section=s.id; render(); };
+$("unit").innerHTML=D.engines.map(e=>`<option value="${e.unit}">${e.unit}</option>`).join("");
+// open on the engine of median life, late enough to show wear; ?engine=&cycle=&section= override
+const byLife=[...D.engines].sort((a,b)=>a.life-b.life), q=new URLSearchParams(location.search);
+pick(q.get("engine")||byLife[50].unit);
+$("unit").value=engine.unit;
+t=Math.min(engine.life,Math.max(1,+q.get("cycle")||Math.round(engine.life*.8)));
+if (D.sections.some(s=>s.id===q.get("section"))) section=q.get("section");
+
+$("unit").onchange=e=>{ pick(e.target.value); render(); };
+$("cycle").oninput=e=>{ stop(); t=+e.target.value; render(); };
+$("play").onclick=()=>{
+  if (timer) return stop();
+  if (t>=engine.life) t=1;
+  $("play").textContent="Pause";
+  timer=setInterval(()=>{ t++; render(); if (t>=engine.life) stop(); },70);
+};
+
+// drag turns the engine; a click without a drag picks the nearest part
+let drag=null;
+cv.onpointerdown=e=>{ drag={x:e.clientX,y:e.clientY,moved:0}; cv.setPointerCapture(e.pointerId); };
+cv.onpointermove=e=>{ if(!drag) return; const dx=e.clientX-drag.x, dy=e.clientY-drag.y; drag.moved+=Math.abs(dx)+Math.abs(dy);
+  yaw=Math.max(-1.25,Math.min(1.25,yaw-dx*.006)); pitch=Math.max(-.5,Math.min(.8,pitch+dy*.004)); drag.x=e.clientX; drag.y=e.clientY; };
+cv.onpointerup=e=>{ if(drag&&drag.moved<6){ const r=cv.getBoundingClientRect(), px=e.clientX-r.left;
+    const near=D.sections.map(s=>[Math.abs(project([STAGE_X[s.id],0,0],r.width,r.height)[0]-px),s.id]).sort((a,b)=>a[0]-b[0])[0];
+    if(near[0]<90){ section=near[1]; render(); } } drag=null; };
+
+if (!gl) $("stage").insertAdjacentText("afterbegin","This browser has 3D graphics switched off.");
+render();
+requestAnimationFrame(frame);
+</script>
+</html>
